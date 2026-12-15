@@ -2,6 +2,7 @@ import { PropertyRenameNames,PropertyRenameOperation } from '@app/operations/Pro
 import { ImportRemover } from '@app/services/remove/ImportRemover';
 import { ClassNameBoundaryRegexBuilder } from '@domain/namespace/ClassNameBoundaryRegexBuilder';
 import { NOT_FOLLOWED_BY_NAMESPACE_CHAR } from '@domain/namespace/PhpPatterns';
+import { RelativeReference, RelativeReferenceLocator } from '@domain/namespace/RelativeReferenceLocator';
 import { UseStatementCreator } from '@domain/namespace/UseStatementCreator';
 import { UseStatementInjector } from '@domain/namespace/UseStatementInjector';
 import { UseStatementLocator } from '@domain/namespace/UseStatementLocator';
@@ -41,6 +42,7 @@ export class MultiFileReferenceUpdater {
     @inject(ClassNameBoundaryRegexBuilder) private classNameBoundaryRegexBuilder: ClassNameBoundaryRegexBuilder,
     @inject(PropertyRenameOperation) private propertyRenameOperation: PropertyRenameOperation,
     @inject(PropertyRenameSettingsResolver) private propertyRenameSettingsResolver: PropertyRenameSettingsResolver,
+    @inject(RelativeReferenceLocator) private relativeReferenceLocator: RelativeReferenceLocator,
   ) {}
 
   public async execute({
@@ -74,12 +76,21 @@ export class MultiFileReferenceUpdater {
       .getFilesUsing(useOldNamespace)
       .filter(fsPath => fsPath !== ignoreFile);
 
+    // Files importing one of its parent namespaces, which may reference it
+    // relatively (`use App\Domain\Secao;` then `new Secao\Tributos()`).
+    const parentIndexedPaths = this.parentNamespaces(useOldNamespace)
+      .flatMap(namespace => this.namespaceIndex.getFilesUsing(namespace))
+      .filter(fsPath => fsPath !== ignoreFile);
+
     const scannedPaths = await this.findAffectedPathsByScan({
       ignoreFile,
       useOldNamespace,
+      useNewNamespace,
+      className,
     });
 
-    const affectedPaths = [...new Set([...indexedPaths, ...scannedPaths])];
+    const directPaths = new Set([...indexedPaths, ...scannedPaths]);
+    const affectedPaths = [...new Set([...directPaths, ...parentIndexedPaths])];
 
     // A single WorkspaceEdit shared by every file touched below, so the
     // whole multi-file refactor lands on VS Code's undo stack as one atomic
@@ -92,8 +103,27 @@ export class MultiFileReferenceUpdater {
       try {
         const { document, text } = await this.textDocumentOpener.execute({ uri: file });
 
+        const relativeReferences = this.relativeReferenceLocator.execute({
+          text,
+          oldFqcn: useOldNamespace,
+          newFqcn: useNewNamespace,
+        });
+
+        // Reached only through a parent namespace import, without
+        // referencing the class at all: nothing to update here.
+        if (!directPaths.has(fsPath) && relativeReferences.length === 0) {
+          return;
+        }
+
         const namespaceMatches = this.addRegexReplacements(edit, file, document, text, namespaceRegex, useNewNamespace);
-        if (classNameRegex) {
+        this.addRelativeReferenceReplacements(edit, file, document, relativeReferences, namespaceMatches);
+
+        // A file that reaches the class only relatively (`Secao\Tributos`)
+        // never refers to it by its bare name: a bare `Tributos` there is
+        // some other class, not to be renamed.
+        const reachesOnlyRelatively = relativeReferences.length > 0 && namespaceMatches.length === 0 &&
+          this.workspacePathResolver.extractDirectoryFromPath(fsPath) !== directoryPath;
+        if (classNameRegex && !reachesOnlyRelatively) {
           this.addRegexReplacements(edit, file, document, text, classNameRegex, newClassName, namespaceMatches);
         }
 
@@ -197,6 +227,26 @@ export class MultiFileReferenceUpdater {
     return ranges;
   }
 
+  /**
+   * References written relative to an imported or enclosing namespace
+   * (`new Secao\Tributos()`), which contain neither the FQCN nor the bare
+   * class name: https://github.com/rejmann/php-namespace-refactor/issues/100
+   */
+  private addRelativeReferenceReplacements(
+    edit: WorkspaceEdit,
+    uri: Uri,
+    document: TextDocument,
+    references: RelativeReference[],
+    excludeWithin: MatchRange[],
+  ): void {
+    for (const { start, end, replacement } of references) {
+      if (excludeWithin.some(range => start >= range.start && end <= range.end)) {
+        continue;
+      }
+      edit.replace(uri, new Range(document.positionAt(start), document.positionAt(end)), replacement);
+    }
+  }
+
   private async appendUseStatement(
     edit: WorkspaceEdit,
     file: Uri,
@@ -233,9 +283,13 @@ export class MultiFileReferenceUpdater {
 
   private async findAffectedPathsByScan({
     useOldNamespace,
+    useNewNamespace,
+    className,
     ignoreFile,
   }: {
     useOldNamespace: string,
+    useNewNamespace: string,
+    className: string,
     ignoreFile: string,
   }): Promise<string[]> {
     const allFiles = await this.workspaceFileFinder.execute();
@@ -249,7 +303,11 @@ export class MultiFileReferenceUpdater {
         const fileContent = await workspace.fs.readFile(file);
         const text = Buffer.from(fileContent).toString();
 
-        if (!text.includes(useOldNamespace)) {
+        const referencesClass = text.includes(useOldNamespace) || (
+          text.includes(className) &&
+          this.relativeReferenceLocator.execute({ text, oldFqcn: useOldNamespace, newFqcn: useNewNamespace }).length > 0
+        );
+        if (!referencesClass) {
           return null;
         }
 
@@ -260,5 +318,11 @@ export class MultiFileReferenceUpdater {
     }));
 
     return matches.filter((fsPath): fsPath is string => fsPath !== null);
+  }
+
+  /** `A\B\C` → [`A\B\C`, `A\B`, `A`] */
+  private parentNamespaces(fqcn: string): string[] {
+    const segments = fqcn.split('\\');
+    return segments.map((_, i) => segments.slice(0, segments.length - i).join('\\'));
   }
 }
