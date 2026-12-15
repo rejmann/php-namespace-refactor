@@ -10,6 +10,7 @@ import { PropertyRenameOperation } from '../app/operations/PropertyRenameOperati
 import { ImportRemover } from '../app/services/remove/ImportRemover';
 import { MultiFileReferenceUpdater } from '../app/services/update/MultiFileReferenceUpdater';
 import { ClassNameBoundaryRegexBuilder } from '../domain/namespace/ClassNameBoundaryRegexBuilder';
+import { RelativeReferenceLocator } from '../domain/namespace/RelativeReferenceLocator';
 import { UseStatementCreator } from '../domain/namespace/UseStatementCreator';
 import { UseStatementInjector } from '../domain/namespace/UseStatementInjector';
 import { UseStatementLocator } from '../domain/namespace/UseStatementLocator';
@@ -79,6 +80,7 @@ function buildUpdater(
     new ClassNameBoundaryRegexBuilder(),
     propertyRenameOperation,
     fakePropertyRenameSettingsResolver(propertyRenameEnabled),
+    new RelativeReferenceLocator(),
   );
 }
 
@@ -437,5 +439,58 @@ suite('MultiFileReferenceUpdater', () => {
       text.includes('use App\\Controller\\RenamedClass\\Bar\\FormType as BarFormType;'),
       `the aliased sub-namespace import should be left untouched, got:\n${text}`,
     );
+  });
+
+  /**
+   * https://github.com/rejmann/php-namespace-refactor/issues/100
+   */
+  suite('partially qualified references', () => {
+    async function run(consumerContent: string, newFqcn: string, newFileName: string): Promise<string> {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'php-namespace-refactor-'));
+      const consumerDir = path.join(dir, 'Http');
+      await fs.mkdir(consumerDir);
+      const consumerUri = await writeTempPhpFile(consumerDir, 'Importer.php', consumerContent);
+
+      const namespaceIndex = new NamespaceIndex(os.tmpdir());
+      namespaceIndex.parseAndAdd(consumerUri.fsPath, consumerContent);
+
+      await buildUpdater(namespaceIndex).execute({
+        useOldNamespace: 'App\\Domain\\Secao\\Tributos',
+        useNewNamespace: newFqcn,
+        oldUri: vscode.Uri.file(path.join(dir, 'Tributos.php')),
+        newUri: vscode.Uri.file(path.join(dir, newFileName)),
+      });
+
+      return (await vscode.workspace.openTextDocument(consumerUri)).getText();
+    }
+
+    test('renames a reference relative to an imported parent namespace', async () => {
+      const text = await run(
+        '<?php\n\nnamespace App\\Http;\n\nuse App\\Domain\\Secao;\nuse App\\Other\\Tributos;\n\nclass Importer\n{\n    public function x() { return [new Secao\\Tributos(), new Tributos()]; }\n}\n',
+        'App\\Domain\\Secao\\Impostos',
+        'Impostos.php',
+      );
+
+      assert.ok(text.includes('new Secao\\Impostos()'), `relative reference not updated, got:\n${text}`);
+      assert.ok(text.includes('use App\\Other\\Tributos;'), `an unrelated import was renamed, got:\n${text}`);
+      assert.ok(text.includes('new Tributos()'), `an unrelated bare class name was renamed, got:\n${text}`);
+    });
+
+    test('rewrites the reference to the new FQCN when the class leaves the imported namespace', async () => {
+      const text = await run(
+        '<?php\n\nnamespace App\\Http;\n\nuse App\\Domain\\Secao;\n\nclass Importer\n{\n    public function x() { return new Secao\\Tributos(); }\n}\n',
+        'App\\Fiscal\\Tributos',
+        'Tributos.php',
+      );
+
+      assert.ok(text.includes('new \\App\\Fiscal\\Tributos()'), `relative reference not updated, got:\n${text}`);
+    });
+
+    test('leaves a file importing a parent namespace alone when it does not reference the class', async () => {
+      const content = '<?php\n\nnamespace App\\Http;\n\nuse App\\Domain\\Secao;\nuse App\\Other\\Tributos;\n\nclass Importer\n{\n    private Tributos $tributos;\n}\n';
+      const text = await run(content, 'App\\Domain\\Secao\\Impostos', 'Impostos.php');
+
+      assert.strictEqual(text, content);
+    });
   });
 });
